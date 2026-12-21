@@ -1,6 +1,6 @@
 """
 MEATER Cloud -> Amazon Echo Show Live Dashboard
-Zero-dependency Python 3 stdlib server for home LAN viewing in Echo Show Silk Browser.
+Zero-dependency Python 3 stdlib server for home LAN or cloud viewing in Echo Show Silk Browser.
 """
 
 from __future__ import annotations
@@ -129,10 +129,56 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
+def compute_pace(series: list[dict[str, Any]], target_c: float | None) -> dict[str, Any]:
+    """Compute recent climb rate (per 10 min) and detect classic BBQ stall."""
+    if len(series) < 2:
+        return {"rate_c_per_10m": None, "rate_f_per_10m": None, "is_stalling": False}
+
+    latest = series[-1]
+    latest_t = latest["t"]
+    latest_ic = latest.get("internal_c")
+    if latest_ic is None:
+        return {"rate_c_per_10m": None, "rate_f_per_10m": None, "is_stalling": False}
+
+    # Find a point roughly 10-15 minutes earlier (fallback to earliest point if >= 3 min span)
+    target_lookback = latest_t - 600
+    ref = None
+    for pt in series:
+        if pt.get("internal_c") is None:
+            continue
+        if pt["t"] <= target_lookback:
+            ref = pt
+        else:
+            break
+    if ref is None:
+        ref = next((pt for pt in series if pt.get("internal_c") is not None), None)
+    if ref is None or (latest_t - ref["t"]) < 180:
+        return {"rate_c_per_10m": None, "rate_f_per_10m": None, "is_stalling": False}
+
+    dt_min = (latest_t - ref["t"]) / 60.0
+    delta_c = latest_ic - ref["internal_c"]
+    rate_c_10m = round((delta_c / dt_min) * 10.0, 2)
+    rate_f_10m = round(rate_c_10m * 9.0 / 5.0, 1)
+
+    # Classic BBQ stall: >= 145F (62.8C), at least 10 min of history, climbing <= 0.4F/10m, not yet at target
+    near_target = target_c is not None and latest_ic >= (target_c - 1.7)
+    is_stalling = (
+        (latest_t - ref["t"]) >= 600
+        and latest_ic >= 62.8
+        and rate_f_10m <= 0.4
+        and not near_target
+    )
+    return {
+        "rate_c_per_10m": rate_c_10m,
+        "rate_f_per_10m": rate_f_10m,
+        "is_stalling": is_stalling,
+    }
+
+
 class MeaterCloudClient:
     """Minimal stdlib client for MEATER Cloud Public REST API v1 with 30s caching."""
 
-    # ponytail: single in-memory cache + lock is plenty for a home LAN dashboard;
+    # ponytail: single in-memory cache + lock is plenty for a personal dashboard;
     # upgrade only if hosting multi-tenant users.
     def __init__(
         self,
@@ -180,6 +226,7 @@ class MeaterCloudClient:
                     if len(series) > MAX_HISTORY_POINTS:
                         del series[:-MAX_HISTORY_POINTS]
             dev["history"] = list(series)
+            dev.update(compute_pace(series, dev.get("target_c")))
 
     def _reload_credentials_if_needed(self) -> None:
         for path in self._env_paths:
@@ -201,7 +248,7 @@ class MeaterCloudClient:
     ) -> dict[str, Any]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "meater-echo-dashboard/1.0",
+            "User-Agent": "meater-echo-dashboard/1.1",
         }
         data_bytes = None
         if body is not None:
@@ -228,7 +275,7 @@ class MeaterCloudClient:
             or self.password == "your_meater_cloud_password"
         ):
             raise ValueError(
-                "Add your MEATER Cloud email & password to .env, save it, and tap Refresh."
+                "Add your MEATER Cloud email & password to environment variables (or .env), save, and tap Refresh."
             )
         resp = self._http_json(
             "POST",
@@ -243,22 +290,21 @@ class MeaterCloudClient:
 
     def _mock_devices(self) -> list[dict[str, Any]]:
         elapsed = int(time.time() - self._mock_start)
-        # Slowly tick up temperature and tick down remaining time so Echo Show preview feels alive
         temp_bump = min(18.0, elapsed * 0.04)
         remaining = max(0, 5420 - elapsed)
         raw_devices = [
             {
                 "id": "demo-probe-1",
                 "temperature": {
-                    "internal": 73.5 + temp_bump,   # ~164°F climbing toward 203°F
-                    "ambient": 108.9 + (0.4 if (elapsed // 10) % 2 == 0 else -0.3),  # ~228°F
+                    "internal": 73.5 + temp_bump,
+                    "ambient": 108.9 + (0.4 if (elapsed // 10) % 2 == 0 else -0.3),
                 },
                 "cook": {
                     "id": "demo-cook-1",
                     "name": "Smoked Brisket Flat (Demo)",
                     "state": "Resting" if remaining == 0 else "Cooking",
                     "temperature": {
-                        "target": 95.0,  # 203°F
+                        "target": 95.0,
                         "peak": 73.5 + temp_bump,
                     },
                     "time": {
@@ -271,7 +317,6 @@ class MeaterCloudClient:
         ]
         devices = [normalize_device(d) for d in raw_devices]
         now_int = int(time.time())
-        # Pre-seed a realistic 40-minute mock curve so the chart is immediately visible in demo mode
         mock_history = []
         for step in range(20, 0, -1):
             t = now_int - step * 120
@@ -289,6 +334,7 @@ class MeaterCloudClient:
                 }
             )
         devices[0]["history"] = mock_history
+        devices[0].update(compute_pace(mock_history, devices[0].get("target_c")))
         return devices
 
     def get_status(self, force: bool = False) -> dict[str, Any]:
@@ -317,7 +363,6 @@ class MeaterCloudClient:
                     resp = self._http_json("GET", "/devices", token=self._token)
                 except urllib.error.HTTPError as exc:
                     if exc.code == 401:
-                        # Token expired; re-authenticate once
                         self._login()
                         resp = self._http_json("GET", "/devices", token=self._token)
                     else:
@@ -336,7 +381,7 @@ class MeaterCloudClient:
             except urllib.error.HTTPError as exc:
                 detail = f"MEATER Cloud HTTP {exc.code}"
                 if exc.code == 401:
-                    detail = "MEATER Cloud login failed (401). Double-check MEATER_EMAIL and MEATER_PASSWORD in .env."
+                    detail = "MEATER Cloud login failed (401). Double-check MEATER_EMAIL and MEATER_PASSWORD."
                 elif exc.code == 429:
                     detail = "MEATER Cloud rate limit hit (429). Waiting 30s before next poll."
                 payload = {
@@ -368,52 +413,62 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <title>MEATER Kitchen Display</title>
   <style>
     :root {
-      --bg: #11100f;
-      --surface: #1b1917;
-      --surface-2: #24211e;
-      --border: #322d28;
+      --bg: #0f0e0d;
+      --surface: #1a1816;
+      --surface-2: #23201d;
+      --border: #332e29;
       --text: #faf7f2;
       --muted: #a8a096;
       --ember: #f97316;
       --ember-soft: rgba(249, 115, 22, 0.16);
+      --gold: #eab308;
+      --gold-soft: rgba(234, 179, 8, 0.16);
       --ready: #22c55e;
       --ready-soft: rgba(34, 197, 94, 0.16);
       --alert: #ef4444;
-      --alert-soft: rgba(239, 68, 68, 0.16);
+      --alert-soft: rgba(239, 68, 68, 0.20);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
-    body {
+    html, body {
+      height: 100%;
       background: var(--bg);
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      padding: 16px 22px 18px;
       user-select: none;
     }
 
+    body {
+      display: flex;
+      flex-direction: column;
+      padding: 10px 16px 10px;
+      gap: 10px;
+      overflow: hidden;
+    }
+
+    /* Top Control Strip */
     header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding-bottom: 14px;
+      gap: 10px;
+      padding-bottom: 8px;
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
       flex-wrap: wrap;
     }
 
     .brand {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      min-width: 0;
     }
 
     .live-dot {
-      width: 12px;
-      height: 12px;
+      width: 11px;
+      height: 11px;
       border-radius: 50%;
       background: var(--ready);
       box-shadow: 0 0 10px var(--ready);
@@ -424,27 +479,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .live-dot.error { background: var(--alert); box-shadow: 0 0 10px var(--alert); }
 
     .brand-title {
-      font-size: clamp(18px, 2.2vw, 26px);
-      font-weight: 700;
-      letter-spacing: 0.02em;
+      font-size: clamp(16px, 2vw, 22px);
+      font-weight: 800;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
-    .mode-badge {
-      font-size: 12px;
-      font-weight: 700;
+    .pill {
+      font-size: 11px;
+      font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.08em;
       padding: 4px 10px;
       border-radius: 999px;
-      background: var(--ember-soft);
-      color: var(--ember);
-      border: 1px solid rgba(249, 115, 22, 0.35);
+      white-space: nowrap;
     }
+
+    .pill.ember { background: var(--ember-soft); color: var(--ember); border: 1px solid rgba(249, 115, 22, 0.35); }
+    .pill.gold  { background: var(--gold-soft);  color: var(--gold);  border: 1px solid rgba(234, 179, 8, 0.45); }
+    .pill.ready { background: var(--ready-soft); color: var(--ready); border: 1px solid rgba(34, 197, 94, 0.45); }
+    .pill.alert { background: var(--alert-soft); color: #fca5a5;      border: 1px solid rgba(239, 68, 68, 0.55); }
 
     .controls {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 7px;
       flex-wrap: wrap;
     }
 
@@ -452,10 +513,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 8px 14px;
-      font-size: 14px;
-      font-weight: 600;
+      border-radius: 9px;
+      padding: 6px 11px;
+      font-size: 13px;
+      font-weight: 700;
       cursor: pointer;
     }
 
@@ -465,117 +526,150 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-color: rgba(34, 197, 94, 0.45);
     }
 
+    .btn.warn {
+      background: var(--alert-soft);
+      color: #fecaca;
+      border-color: rgba(239, 68, 68, 0.55);
+    }
+
+    /* Main Workspace (fills remaining Echo Show screen with zero scroll) */
     main {
       flex: 1;
+      min-height: 0;
       display: flex;
       flex-direction: column;
-      justify-content: center;
-      gap: 16px;
-      padding: 18px 0 8px;
+      gap: 10px;
     }
 
     .probes {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-      gap: 16px;
-      width: 100%;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 20px 24px;
+      flex: 1;
+      min-height: 0;
       display: flex;
       flex-direction: column;
-      gap: 18px;
-    }
-
-    .card-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
       gap: 12px;
     }
 
-    .cook-name {
-      font-size: clamp(20px, 2.6vw, 32px);
-      font-weight: 700;
-      line-height: 1.15;
+    .probes.multi {
+      overflow-y: auto;
+      padding-right: 2px;
     }
 
-    .state-pill {
-      font-size: 13px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      padding: 6px 12px;
-      border-radius: 999px;
-      background: var(--ember-soft);
-      color: var(--ember);
-      white-space: nowrap;
-    }
-
-    .state-pill.ready {
-      background: var(--ready-soft);
-      color: var(--ready);
-    }
-
-    .hero-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-      align-items: stretch;
-    }
-
-    .metric-box {
-      background: var(--surface-2);
+    .card {
+      flex: 1;
+      min-height: 0;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 16px 20px;
+      border-radius: 16px;
+      padding: 12px 16px;
       display: flex;
       flex-direction: column;
-      justify-content: center;
+      gap: 10px;
     }
 
-    .metric-label {
-      font-size: 13px;
+    .alert-strip {
+      background: var(--alert-soft);
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      color: #fecaca;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 14px;
       font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .alert-strip.gold {
+      background: var(--gold-soft);
+      border-color: rgba(234, 179, 8, 0.5);
+      color: #fef08a;
+    }
+
+    .alert-strip.ready {
+      background: var(--ready-soft);
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #bbf7d0;
+    }
+
+    /* 3-Tile Hero Strip */
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 1.15fr 0.9fr;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .tile {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .tile.alarm {
+      border-color: rgba(239, 68, 68, 0.85);
+      background: linear-gradient(180deg, rgba(239, 68, 68, 0.16), var(--surface-2));
+      animation: pulseBorder 1.8s ease-in-out infinite;
+    }
+
+    @keyframes pulseBorder {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.35); }
+      50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.15); }
+    }
+
+    .tile-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tile-label {
+      font-size: 11px;
+      font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.09em;
       color: var(--muted);
-      margin-bottom: 6px;
     }
 
-    .metric-value {
-      font-size: clamp(44px, 7vw, 84px);
+    .big-num {
+      font-size: clamp(34px, 5.4vw, 68px);
       font-weight: 800;
       line-height: 1;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
       font-variant-numeric: tabular-nums;
     }
 
-    .metric-value.temp { color: var(--ember); }
-    .metric-value.ready { color: var(--ready); }
+    .big-num.ember { color: var(--ember); }
+    .big-num.ready { color: var(--ready); }
+    .big-num.gold  { color: var(--gold); }
+    .big-num.alert { color: #f87171; }
 
-    .metric-sub {
-      margin-top: 10px;
-      font-size: clamp(14px, 1.6vw, 19px);
+    .tile-sub {
+      font-size: clamp(12px, 1.35vw, 16px);
       color: var(--muted);
       font-variant-numeric: tabular-nums;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
-    .progress-wrap {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
+    .tile-sub strong { color: var(--text); font-weight: 700; }
+    .eta-clock { color: var(--gold); font-weight: 800; }
 
     .progress-track {
       width: 100%;
-      height: 14px;
+      height: 8px;
       border-radius: 999px;
-      background: var(--surface-2);
+      background: #141210;
       border: 1px solid var(--border);
       overflow: hidden;
     }
@@ -591,26 +685,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: linear-gradient(90deg, #16a34a, #22c55e);
     }
 
-    .meta-row {
+    .pit-split {
       display: flex;
+      flex-direction: column;
       justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 10px;
-      font-size: clamp(14px, 1.5vw, 18px);
+      height: 100%;
+      gap: 8px;
+    }
+
+    .pit-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .pit-temp {
+      font-size: clamp(26px, 3.6vw, 44px);
+      font-weight: 800;
+      line-height: 1;
+      color: var(--gold);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pit-temp.alert { color: #f87171; }
+
+    .pace-line {
+      border-top: 1px solid var(--border);
+      padding-top: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: clamp(12px, 1.3vw, 15px);
       color: var(--muted);
       font-variant-numeric: tabular-nums;
     }
 
-    .meta-row strong { color: var(--text); font-weight: 700; }
+    .pace-val { font-weight: 800; color: var(--text); }
+    .pace-val.stall { color: var(--gold); }
 
+    /* Graph Area (automatically flexes to fill the rest of the Echo Show screen) */
     .chart-box {
+      flex: 1;
+      min-height: 120px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 12px 14px 10px;
+      border-radius: 13px;
+      padding: 8px 12px 6px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 4px;
     }
 
     .chart-header {
@@ -619,77 +744,65 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
-      font-size: 12px;
-      font-weight: 700;
+      font-size: 11px;
+      font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.08em;
       color: var(--muted);
+      flex-shrink: 0;
     }
 
     .legend {
       display: flex;
-      gap: 14px;
+      gap: 12px;
       align-items: center;
       font-weight: 600;
       text-transform: none;
       letter-spacing: 0;
-      font-size: 13px;
+      font-size: 12px;
     }
 
-    .legend-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .swatch {
-      width: 12px;
-      height: 3px;
-      border-radius: 2px;
-      display: inline-block;
-    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch { width: 11px; height: 3px; border-radius: 2px; display: inline-block; }
 
     .chart-svg {
+      flex: 1;
       width: 100%;
-      height: clamp(135px, 22vh, 210px);
+      height: 100%;
+      min-height: 95px;
       display: block;
     }
 
     .chart-empty {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       color: var(--muted);
       font-size: 14px;
-      padding: 20px 8px;
       text-align: center;
     }
 
     .empty-state {
+      margin: auto;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 36px 28px;
+      border-radius: 16px;
+      padding: 28px 24px;
       text-align: center;
-      max-width: 720px;
-      margin: 0 auto;
+      max-width: 640px;
     }
 
-    .empty-state h2 {
-      font-size: clamp(22px, 3vw, 32px);
-      margin-bottom: 10px;
-    }
-
-    .empty-state p {
-      color: var(--muted);
-      font-size: clamp(15px, 1.8vw, 19px);
-      line-height: 1.5;
-    }
+    .empty-state h2 { font-size: clamp(20px, 2.8vw, 30px); margin-bottom: 8px; }
+    .empty-state p { color: var(--muted); font-size: clamp(14px, 1.6vw, 18px); line-height: 1.5; }
 
     .error-banner {
       background: var(--alert-soft);
-      border: 1px solid rgba(239, 68, 68, 0.45);
+      border: 1px solid rgba(239, 68, 68, 0.5);
       color: #fecaca;
       border-radius: 12px;
       padding: 14px 18px;
-      font-size: 16px;
+      font-size: 15px;
     }
 
     footer {
@@ -697,17 +810,105 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       justify-content: space-between;
       align-items: center;
       color: var(--muted);
-      font-size: 13px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
+      font-size: 12px;
+      flex-shrink: 0;
+      gap: 8px;
+    }
+
+    /* Pit Guard & Chime Settings Drawer */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 14px;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+      width: 100%;
+      max-width: 480px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .modal-head h3 { font-size: 18px; font-weight: 800; }
+
+    .preset-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .stepper-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
       gap: 10px;
+    }
+
+    .stepper {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .stepper-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .step-btn {
+      width: 38px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      font-size: 18px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .step-val {
+      font-size: 22px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      min-width: 68px;
+      text-align: center;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
       flex-wrap: wrap;
     }
 
-    @media (max-width: 640px) {
+    @media (max-width: 720px) {
+      body { overflow: auto; height: auto; min-height: 100vh; }
       .hero-grid { grid-template-columns: 1fr; }
-      body { padding: 12px 14px; }
-      .card { padding: 16px; }
+      .chart-box { min-height: 180px; }
     }
   </style>
 </head>
@@ -715,45 +916,162 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <header>
     <div class="brand">
       <div id="liveDot" class="live-dot idle"></div>
-      <div class="brand-title">MEATER Kitchen Monitor</div>
-      <span id="modeBadge" class="mode-badge" style="display:none;">DEMO</span>
+      <div id="cookTitle" class="brand-title">MEATER Kitchen Monitor</div>
+      <span id="statePill" class="pill ember" style="display:none;">COOKING</span>
+      <span id="modeBadge" class="pill gold" style="display:none;">DEMO</span>
     </div>
     <div class="controls">
       <button id="unitBtn" class="btn" type="button">°F</button>
-      <button id="awakeBtn" class="btn" type="button">Keep Echo Awake: OFF</button>
+      <button id="guardBtn" class="btn" type="button">Pit Guard: OFF</button>
+      <button id="chimeBtn" class="btn active" type="button">Chimes: ON</button>
+      <button id="awakeBtn" class="btn" type="button">Awake: OFF</button>
       <button id="refreshBtn" class="btn" type="button">Refresh</button>
     </div>
   </header>
 
   <main id="content">
     <div class="empty-state">
-      <h2>Connecting to MEATER Cloud...</h2>
-      <p>Pulling active cook data.</p>
+      <h2>Connecting to MEATER Cloud…</h2>
+      <p>Pulling live probe data.</p>
     </div>
   </main>
 
   <footer>
-    <span id="updatedLabel">Waiting for first update...</span>
-    <span>Auto-refreshes every 30s</span>
+    <span id="updatedLabel">Waiting for first update…</span>
+    <span id="footerRight">Auto-refreshes every 30s</span>
   </footer>
+
+  <!-- Pit Guard & Chimes Drawer -->
+  <div id="guardModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Pit Guard &amp; Kitchen Chimes</h3>
+        <button id="closeModalBtn" class="btn" type="button">Done</button>
+      </div>
+
+      <div class="modal-actions">
+        <button id="toggleGuardInsideBtn" class="btn" type="button">Pit Guard: OFF</button>
+        <button id="testChimeBtn" class="btn" type="button">Test Chime</button>
+      </div>
+
+      <div class="preset-row">
+        <button class="btn preset-btn" data-min="200" data-max="250" type="button">Low &amp; Slow<br>200–250°F</button>
+        <button class="btn preset-btn" data-min="250" data-max="325" type="button">Hot &amp; Fast<br>250–325°F</button>
+        <button class="btn preset-btn" data-min="350" data-max="450" type="button">Grill<br>350–450°F</button>
+      </div>
+
+      <div class="stepper-grid">
+        <div class="stepper">
+          <span class="tile-label">Min Pit Temp (°F)</span>
+          <div class="stepper-controls">
+            <button id="minDown" class="step-btn" type="button">−</button>
+            <span id="minValLabel" class="step-val">200°F</span>
+            <button id="minUp" class="step-btn" type="button">+</button>
+          </div>
+        </div>
+        <div class="stepper">
+          <span class="tile-label">Max Pit Temp (°F)</span>
+          <div class="stepper-controls">
+            <button id="maxDown" class="step-btn" type="button">−</button>
+            <span id="maxValLabel" class="step-val">250°F</span>
+            <button id="maxUp" class="step-btn" type="button">+</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size:12px; color:var(--muted); line-height:1.4;">
+        Chimes alert you on this Echo Show when meat is within <strong>5°F of target</strong>, when it hits <strong>Pull Now / Ready</strong>, or when Pit Guard spots a fire dip or flare-up.
+      </div>
+    </div>
+  </div>
 
   <script>
     let unit = (localStorage.getItem("meater_unit") || "__DEFAULT_UNIT__").toUpperCase() === "C" ? "C" : "F";
+    let guardEnabled = localStorage.getItem("meater_guard_on") === "1";
+    let guardMinF = parseInt(localStorage.getItem("meater_guard_min_f") || "200", 10);
+    let guardMaxF = parseInt(localStorage.getItem("meater_guard_max_f") || "250", 10);
+    let chimesEnabled = localStorage.getItem("meater_chimes_on") !== "0";
+
     let lastData = null;
     let keepAwake = false;
     let audioCtx = null;
     let awakeOsc = null;
 
+    // Alert deduplication so chimes never spam
+    const alertedNear = new Set();
+    const alertedReady = new Set();
+    let lastPitChimeTs = 0;
+
     const unitBtn = document.getElementById("unitBtn");
+    const guardBtn = document.getElementById("guardBtn");
+    const chimeBtn = document.getElementById("chimeBtn");
     const awakeBtn = document.getElementById("awakeBtn");
     const refreshBtn = document.getElementById("refreshBtn");
     const contentEl = document.getElementById("content");
     const liveDot = document.getElementById("liveDot");
+    const cookTitleEl = document.getElementById("cookTitle");
+    const statePillEl = document.getElementById("statePill");
     const modeBadge = document.getElementById("modeBadge");
     const updatedLabel = document.getElementById("updatedLabel");
 
-    function updateUnitButton() {
+    const guardModal = document.getElementById("guardModal");
+    const toggleGuardInsideBtn = document.getElementById("toggleGuardInsideBtn");
+    const minValLabel = document.getElementById("minValLabel");
+    const maxValLabel = document.getElementById("maxValLabel");
+
+    function ensureAudioCtx() {
+      if (!audioCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) audioCtx = new AudioCtx();
+      }
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function playToneSequence(notes) {
+      if (!chimesEnabled) return;
+      const ctx = ensureAudioCtx();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      notes.forEach(([freq, startOffset, dur]) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(0.18, now + startOffset + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + dur + 0.02);
+      });
+    }
+
+    function chimeNear()  { playToneSequence([[587.33, 0, 0.22], [880.0, 0.24, 0.35]]); }
+    function chimeReady() { playToneSequence([[523.25, 0, 0.18], [659.25, 0.20, 0.18], [783.99, 0.40, 0.45]]); }
+    function chimePit()   { playToneSequence([[440.0, 0, 0.22], [349.23, 0.26, 0.32]]); }
+
+    function syncControlLabels() {
       unitBtn.textContent = "°" + unit;
+      chimeBtn.textContent = "Chimes: " + (chimesEnabled ? "ON" : "OFF");
+      chimeBtn.classList.toggle("active", chimesEnabled);
+      guardBtn.textContent = guardEnabled ? `Pit: ${guardMinF}–${guardMaxF}°F` : "Pit Guard: OFF";
+      guardBtn.classList.toggle("active", guardEnabled);
+      toggleGuardInsideBtn.textContent = "Pit Guard: " + (guardEnabled ? "ON" : "OFF");
+      toggleGuardInsideBtn.classList.toggle("active", guardEnabled);
+      minValLabel.textContent = guardMinF + "°F";
+      maxValLabel.textContent = guardMaxF + "°F";
+    }
+
+    function saveGuardSettings() {
+      localStorage.setItem("meater_guard_on", guardEnabled ? "1" : "0");
+      localStorage.setItem("meater_guard_min_f", String(guardMinF));
+      localStorage.setItem("meater_guard_max_f", String(guardMaxF));
+      syncControlLabels();
+      if (lastData) render(lastData);
     }
 
     function fmtTemp(dev, keyBase) {
@@ -762,12 +1080,54 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return Math.round(val) + "°" + unit;
     }
 
+    function fToDisplayUnit(fVal) {
+      return unit === "C" ? (fVal - 32) * 5 / 9 : fVal;
+    }
+
+    function formatDoneClock(remainingS) {
+      if (remainingS === null || remainingS === undefined || remainingS < 0) return "";
+      if (remainingS === 0) return "Ready now";
+      const done = new Date(Date.now() + remainingS * 1000);
+      return "Done ~" + done.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    }
+
     function escapeHtml(str) {
       return String(str || "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function evaluateAlerts(devices) {
+      let anyPitAlarm = false;
+      devices.forEach((dev) => {
+        const cookKey = dev.id + ":" + (dev.cook_id || dev.cook_name);
+        const isReady = dev.remaining_s === 0 || /rest|finish|ready|remove/i.test(dev.state || "") ||
+          (dev.internal_f !== null && dev.target_f !== null && dev.internal_f >= dev.target_f);
+        const isNear = !isReady && dev.internal_f !== null && dev.target_f !== null &&
+          (dev.target_f - dev.internal_f) <= 5.0;
+
+        if (isReady && !alertedReady.has(cookKey)) {
+          alertedReady.add(cookKey);
+          chimeReady();
+        } else if (isNear && !alertedNear.has(cookKey)) {
+          alertedNear.add(cookKey);
+          chimeNear();
+        }
+
+        if (guardEnabled && dev.ambient_f !== null) {
+          if (dev.ambient_f < guardMinF || dev.ambient_f > guardMaxF) {
+            anyPitAlarm = true;
+          }
+        }
+      });
+
+      guardBtn.classList.toggle("warn", anyPitAlarm);
+      if (anyPitAlarm && (Date.now() - lastPitChimeTs) > 120000) {
+        lastPitChimeTs = Date.now();
+        chimePit();
+      }
     }
 
     function renderChart(dev) {
@@ -783,8 +1143,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>`;
       }
 
-      const W = 720, H = 180;
-      const padL = 48, padR = 16, padT = 14, padB = 26;
+      const W = 800, H = 190;
+      const padL = 44, padR = 14, padT = 14, padB = 22;
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
 
@@ -795,6 +1155,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
       const targetVal = dev["target_" + u];
       if (targetVal != null) vals.push(targetVal);
+
+      const gMin = guardEnabled ? fToDisplayUnit(guardMinF) : null;
+      const gMax = guardEnabled ? fToDisplayUnit(guardMaxF) : null;
+      if (gMin != null) vals.push(gMin);
+      if (gMax != null) vals.push(gMax);
 
       const rawMin = Math.min(...vals);
       const rawMax = Math.max(...vals);
@@ -823,19 +1188,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const areaPts = internalPts.length ? `${firstX},${baseY} ${internalPts.join(" ")} ${lastX},${baseY}` : "";
 
       const midYVal = Math.round((minY + maxY) / 2);
-      const yTicks = [maxY, midYVal, minY];
-      const gridLines = yTicks.map((yv) => {
+      const gridLines = [maxY, midYVal, minY].map((yv) => {
         const py = yOf(yv).toFixed(1);
         return `
           <line x1="${padL}" y1="${py}" x2="${W - padR}" y2="${py}" stroke="#2e2a26" stroke-width="1" />
-          <text x="${padL - 8}" y="${(parseFloat(py) + 4).toFixed(1)}" fill="#a8a096" font-size="11" text-anchor="end">${yv}°</text>`;
+          <text x="${padL - 7}" y="${(parseFloat(py) + 4).toFixed(1)}" fill="#a8a096" font-size="11" text-anchor="end">${yv}°</text>`;
       }).join("");
+
+      let guardBand = "";
+      if (guardEnabled && gMin != null && gMax != null) {
+        const yHi = yOf(gMax).toFixed(1);
+        const yLo = yOf(gMin).toFixed(1);
+        const bandH = Math.max(1, parseFloat(yLo) - parseFloat(yHi)).toFixed(1);
+        guardBand = `
+          <rect x="${padL}" y="${yHi}" width="${plotW}" height="${bandH}" fill="rgba(234, 179, 8, 0.06)" />
+          <line x1="${padL}" y1="${yHi}" x2="${W - padR}" y2="${yHi}" stroke="rgba(239, 68, 68, 0.45)" stroke-width="1" stroke-dasharray="3 4" />
+          <line x1="${padL}" y1="${yLo}" x2="${W - padR}" y2="${yLo}" stroke="rgba(239, 68, 68, 0.45)" stroke-width="1" stroke-dasharray="3 4" />`;
+      }
 
       let targetLine = "";
       if (targetVal != null) {
         const ty = yOf(targetVal).toFixed(1);
         targetLine = `
-          <line x1="${padL}" y1="${ty}" x2="${W - padR}" y2="${ty}" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="6 5" />
+          <line x1="${padL}" y1="${ty}" x2="${W - padR}" y2="${ty}" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="6 5" />
           <text x="${W - padR - 4}" y="${Math.max(12, parseFloat(ty) - 5).toFixed(1)}" fill="#22c55e" font-size="11" font-weight="700" text-anchor="end">Target ${Math.round(targetVal)}${suffix}</text>`;
       }
 
@@ -861,12 +1236,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               </linearGradient>
             </defs>
             ${gridLines}
+            ${guardBand}
             ${targetLine}
             ${areaPts ? `<polygon points="${areaPts}" fill="url(#${gradId})" />` : ""}
-            ${ambientPts.length > 1 ? `<polyline points="${ambientPts.join(" ")}" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="4 3" opacity="0.85" />` : ""}
+            ${ambientPts.length > 1 ? `<polyline points="${ambientPts.join(" ")}" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="4 3" opacity="0.88" />` : ""}
             ${internalPts.length > 1 ? `<polyline points="${internalPts.join(" ")}" fill="none" stroke="#f97316" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" />` : ""}
-            <text x="${padL}" y="${H - 6}" fill="#a8a096" font-size="11" text-anchor="start">${escapeHtml(startLabel)}</text>
-            <text x="${W - padR}" y="${H - 6}" fill="#a8a096" font-size="11" text-anchor="end">${escapeHtml(endLabel)}</text>
+            <text x="${padL}" y="${H - 5}" fill="#a8a096" font-size="11" text-anchor="start">${escapeHtml(startLabel)}</text>
+            <text x="${W - padR}" y="${H - 5}" fill="#a8a096" font-size="11" text-anchor="end">${escapeHtml(endLabel)}</text>
           </svg>
         </div>`;
     }
@@ -877,11 +1253,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       if (data.fetched_at) {
         const dt = new Date(data.fetched_at * 1000);
-        updatedLabel.textContent = "Last updated: " + dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+        updatedLabel.textContent = "Updated " + dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
       }
 
       if (!data.ok && data.error) {
         liveDot.className = "live-dot error";
+        cookTitleEl.textContent = "MEATER Kitchen Monitor";
+        statePillEl.style.display = "none";
         contentEl.innerHTML = `<div class="error-banner">${escapeHtml(data.error)}</div>`;
         return;
       }
@@ -889,6 +1267,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const devices = data.devices || [];
       if (devices.length === 0) {
         liveDot.className = "live-dot idle";
+        cookTitleEl.textContent = "MEATER Kitchen Monitor";
+        statePillEl.style.display = "none";
         contentEl.innerHTML = `
           <div class="empty-state">
             <h2>No Active Cook Right Now</h2>
@@ -898,42 +1278,123 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       liveDot.className = "live-dot";
+      evaluateAlerts(devices);
+
+      // Put primary cook name right in the slim header when 1 probe is active (saves vertical space on Echo Show!)
+      if (devices.length === 1) {
+        const d0 = devices[0];
+        cookTitleEl.textContent = d0.cook_name;
+        statePillEl.style.display = "inline-block";
+        const isReady0 = d0.remaining_s === 0 || /rest|finish|ready|remove/i.test(d0.state || "") ||
+          (d0.internal_f !== null && d0.target_f !== null && d0.internal_f >= d0.target_f);
+        statePillEl.textContent = isReady0 ? "PULL NOW" : (d0.is_stalling ? "STALLING" : d0.state);
+        statePillEl.className = "pill " + (isReady0 ? "ready" : (d0.is_stalling ? "gold" : "ember"));
+      } else {
+        cookTitleEl.textContent = `MEATER (${devices.length} Probes)`;
+        statePillEl.style.display = "none";
+      }
+
       const cards = devices.map((dev) => {
-        const isReady = dev.remaining_s === 0 || /rest|finish|ready|remove/i.test(dev.state || "");
+        const isReady = dev.remaining_s === 0 || /rest|finish|ready|remove/i.test(dev.state || "") ||
+          (dev.internal_f !== null && dev.target_f !== null && dev.internal_f >= dev.target_f);
+        const isNear = !isReady && dev.internal_f !== null && dev.target_f !== null &&
+          (dev.target_f - dev.internal_f) <= 5.0;
         const pct = dev.progress_pct !== null && dev.progress_pct !== undefined ? dev.progress_pct : 0;
+
         const targetText = dev.target_f !== null ? fmtTemp(dev, "target") : "--";
         const peakText = dev.peak_f !== null ? fmtTemp(dev, "peak") : "--";
         const ambientText = dev.ambient_f !== null ? fmtTemp(dev, "ambient") : "--";
-        const remainingDisplay = dev.remaining_s === 0 ? "READY" : escapeHtml(dev.remaining_text);
+        const remainingDisplay = isReady ? "READY" : escapeHtml(dev.remaining_text);
+        const doneClock = formatDoneClock(dev.remaining_s);
+
+        let pitStatus = "";
+        let pitAlarm = false;
+        if (guardEnabled && dev.ambient_f !== null) {
+          if (dev.ambient_f < guardMinF) {
+            pitAlarm = true;
+            pitStatus = `LOW FIRE (< ${guardMinF}°F)`;
+          } else if (dev.ambient_f > guardMaxF) {
+            pitAlarm = true;
+            pitStatus = `HOT PIT (> ${guardMaxF}°F)`;
+          } else {
+            pitStatus = "IN RANGE";
+          }
+        }
+
+        const rateVal = unit === "C" ? dev.rate_c_per_10m : dev.rate_f_per_10m;
+        let paceText = "Tracking…";
+        if (rateVal !== null && rateVal !== undefined) {
+          const sign = rateVal >= 0 ? "+" : "";
+          paceText = `${sign}${rateVal}°${unit} / 10m`;
+        }
+
+        let bannerHtml = "";
+        if (pitAlarm) {
+          bannerHtml = `<div class="alert-strip"><span>Pit Guard Alert: ${escapeHtml(pitStatus)} — Ambient is ${ambientText}</span></div>`;
+        } else if (isReady) {
+          bannerHtml = `<div class="alert-strip ready"><span>Target Reached — Time to Pull &amp; Rest!</span></div>`;
+        } else if (isNear) {
+          const diff = unit === "C" ? (dev.target_c - dev.internal_c).toFixed(1) : (dev.target_f - dev.internal_f).toFixed(1);
+          bannerHtml = `<div class="alert-strip gold"><span>Almost Ready — ${diff}°${unit} from target (grab foil / board)</span></div>`;
+        }
+
+        const probeSubHeader = devices.length > 1
+          ? `<div class="tile-head" style="margin-bottom:-2px;"><strong style="font-size:17px;">${escapeHtml(dev.cook_name)}</strong><span class="pill ${isReady ? "ready" : "ember"}">${escapeHtml(dev.state)}</span></div>`
+          : "";
 
         return `
           <section class="card">
-            <div class="card-top">
-              <div class="cook-name">${escapeHtml(dev.cook_name)}</div>
-              <div class="state-pill ${isReady ? "ready" : ""}">${escapeHtml(dev.state)}</div>
-            </div>
+            ${probeSubHeader}
+            ${bannerHtml}
 
             <div class="hero-grid">
-              <div class="metric-box">
-                <div class="metric-label">Internal Temp</div>
-                <div class="metric-value ${isReady ? "ready" : "temp"}">${fmtTemp(dev, "internal")}</div>
-                <div class="metric-sub">Target <strong>${targetText}</strong> &nbsp;·&nbsp; Peak ${peakText}</div>
+              <!-- Tile 1: Internal Temp + Progress -->
+              <div class="tile">
+                <div class="tile-head">
+                  <span class="tile-label">Internal Temp</span>
+                  <span class="tile-label" style="color:var(--text);">${pct}%</span>
+                </div>
+                <div class="big-num ${isReady ? "ready" : "ember"}">${fmtTemp(dev, "internal")}</div>
+                <div class="progress-track">
+                  <div class="progress-fill ${isReady ? "ready" : ""}" style="width:${pct}%;"></div>
+                </div>
+                <div class="tile-sub">
+                  <span>Target <strong>${targetText}</strong></span>
+                  <span>Peak ${peakText}</span>
+                </div>
               </div>
 
-              <div class="metric-box">
-                <div class="metric-label">Time Remaining</div>
-                <div class="metric-value ${isReady ? "ready" : ""}">${remainingDisplay}</div>
-                <div class="metric-sub">Elapsed <strong>${escapeHtml(dev.elapsed_text)}</strong></div>
+              <!-- Tile 2: Time Remaining + Clock ETA -->
+              <div class="tile">
+                <div class="tile-head">
+                  <span class="tile-label">Time Remaining</span>
+                  ${doneClock ? `<span class="eta-clock">${escapeHtml(doneClock)}</span>` : ""}
+                </div>
+                <div class="big-num ${isReady ? "ready" : ""}">${remainingDisplay}</div>
+                <div class="tile-sub">
+                  <span>Elapsed <strong>${escapeHtml(dev.elapsed_text)}</strong></span>
+                </div>
               </div>
-            </div>
 
-            <div class="progress-wrap">
-              <div class="progress-track">
-                <div class="progress-fill ${isReady ? "ready" : ""}" style="width: ${pct}%;"></div>
-              </div>
-              <div class="meta-row">
-                <span>Ambient: <strong>${ambientText}</strong></span>
-                <span>Progress: <strong>${pct}%</strong></span>
+              <!-- Tile 3: Pit Ambient + Climb Rate / Stall -->
+              <div class="tile ${pitAlarm ? "alarm" : ""}">
+                <div class="pit-split">
+                  <div>
+                    <div class="tile-head">
+                      <span class="tile-label">Pit Ambient</span>
+                      ${pitAlarm ? `<span class="pill alert">${escapeHtml(pitStatus)}</span>` : (pitStatus ? `<span class="pill ready">OK</span>` : "")}
+                    </div>
+                    <div class="pit-row" style="margin-top:6px;">
+                      <div class="pit-temp ${pitAlarm ? "alert" : ""}">${ambientText}</div>
+                    </div>
+                  </div>
+                  <div class="pace-line">
+                    <span>Pace</span>
+                    ${dev.is_stalling
+                      ? `<span class="pill gold">STALLING (${escapeHtml(paceText)})</span>`
+                      : `<span class="pace-val">${escapeHtml(paceText)}</span>`}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -941,7 +1402,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </section>`;
       }).join("");
 
-      contentEl.innerHTML = `<div class="probes">${cards}</div>`;
+      contentEl.innerHTML = `<div class="probes ${devices.length > 1 ? "multi" : ""}">${cards}</div>`;
     }
 
     async function poll(force = false) {
@@ -952,38 +1413,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         render(data);
       } catch (err) {
         liveDot.className = "live-dot error";
-        contentEl.innerHTML = `<div class="error-banner">Lost connection to local MEATER server. Make sure your PC is awake and start_meater.bat is running.</div>`;
+        contentEl.innerHTML = `<div class="error-banner">Connection interrupted—retrying automatically in 30s.</div>`;
       }
     }
 
-    // Silent Web Audio keep-alive so Echo Show's Silk Browser does not return to the clock after ~10 min
     function toggleKeepAwake() {
       keepAwake = !keepAwake;
       if (keepAwake) {
         try {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          audioCtx = new AudioCtx();
-          const gain = audioCtx.createGain();
-          gain.gain.value = 0.0001; // Inaudible, keeps Silk media session alive
-          awakeOsc = audioCtx.createOscillator();
-          awakeOsc.frequency.value = 20;
-          awakeOsc.connect(gain);
-          gain.connect(audioCtx.destination);
-          awakeOsc.start();
-        } catch (e) {
-          // Fallback: still keep flag on for Wake Lock if supported
-        }
+          const ctx = ensureAudioCtx();
+          if (ctx) {
+            const gain = ctx.createGain();
+            gain.gain.value = 0.0001;
+            awakeOsc = ctx.createOscillator();
+            awakeOsc.frequency.value = 20;
+            awakeOsc.connect(gain);
+            gain.connect(ctx.destination);
+            awakeOsc.start();
+          }
+        } catch (e) {}
         if (navigator.wakeLock && navigator.wakeLock.request) {
           navigator.wakeLock.request("screen").catch(() => {});
         }
-        awakeBtn.textContent = "Keep Echo Awake: ON";
+        awakeBtn.textContent = "Awake: ON";
         awakeBtn.classList.add("active");
       } else {
         try { if (awakeOsc) awakeOsc.stop(); } catch (e) {}
-        try { if (audioCtx) audioCtx.close(); } catch (e) {}
         awakeOsc = null;
-        audioCtx = null;
-        awakeBtn.textContent = "Keep Echo Awake: OFF";
+        awakeBtn.textContent = "Awake: OFF";
         awakeBtn.classList.remove("active");
       }
     }
@@ -991,14 +1448,62 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     unitBtn.addEventListener("click", () => {
       unit = unit === "F" ? "C" : "F";
       localStorage.setItem("meater_unit", unit);
-      updateUnitButton();
+      syncControlLabels();
       if (lastData) render(lastData);
     });
+
+    chimeBtn.addEventListener("click", () => {
+      chimesEnabled = !chimesEnabled;
+      localStorage.setItem("meater_chimes_on", chimesEnabled ? "1" : "0");
+      ensureAudioCtx();
+      syncControlLabels();
+      if (chimesEnabled) chimeNear();
+    });
+
+    guardBtn.addEventListener("click", () => {
+      ensureAudioCtx();
+      syncControlLabels();
+      guardModal.classList.add("open");
+    });
+
+    document.getElementById("closeModalBtn").addEventListener("click", () => {
+      guardModal.classList.remove("open");
+    });
+
+    guardModal.addEventListener("click", (e) => {
+      if (e.target === guardModal) guardModal.classList.remove("open");
+    });
+
+    toggleGuardInsideBtn.addEventListener("click", () => {
+      guardEnabled = !guardEnabled;
+      saveGuardSettings();
+    });
+
+    document.getElementById("testChimeBtn").addEventListener("click", () => {
+      const prev = chimesEnabled;
+      chimesEnabled = true;
+      chimeReady();
+      chimesEnabled = prev;
+    });
+
+    document.querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        guardMinF = parseInt(btn.dataset.min, 10);
+        guardMaxF = parseInt(btn.dataset.max, 10);
+        guardEnabled = true;
+        saveGuardSettings();
+      });
+    });
+
+    document.getElementById("minDown").addEventListener("click", () => { guardMinF = Math.max(100, guardMinF - 5); saveGuardSettings(); });
+    document.getElementById("minUp").addEventListener("click",   () => { guardMinF = Math.min(guardMaxF - 10, guardMinF + 5); saveGuardSettings(); });
+    document.getElementById("maxDown").addEventListener("click", () => { guardMaxF = Math.max(guardMinF + 10, guardMaxF - 5); saveGuardSettings(); });
+    document.getElementById("maxUp").addEventListener("click",   () => { guardMaxF = Math.min(600, guardMaxF + 5); saveGuardSettings(); });
 
     awakeBtn.addEventListener("click", toggleKeepAwake);
     refreshBtn.addEventListener("click", () => poll(true));
 
-    updateUnitButton();
+    syncControlLabels();
     poll();
     setInterval(() => poll(false), 30000);
   </script>
@@ -1012,7 +1517,6 @@ def make_handler(client: MeaterCloudClient, default_unit: str):
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            # Keep terminal output clean for normal home use
             return
 
         def do_GET(self) -> None:  # noqa: N802
@@ -1075,7 +1579,7 @@ def main() -> None:
     print(f"  On your Echo Show: http://{lan_ip}:{args.port}")
     print()
     print('  Echo Show tip: Say "Alexa, open Silk" -> open the URL above,')
-    print('  bookmark it, and tap "Keep Echo Awake: ON".')
+    print('  bookmark it, and tap "Awake: ON".')
     print("  Press Ctrl+C to stop.")
     print("=" * 60)
 

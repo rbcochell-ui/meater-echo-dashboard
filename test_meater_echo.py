@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 from meater_echo import (
     MeaterCloudClient,
     c_to_f,
+    compute_pace,
     format_duration,
     make_handler,
     normalize_device,
@@ -71,7 +72,8 @@ def run_checks() -> None:
             assert resp.status == 200
             html = resp.read().decode("utf-8")
             assert "MEATER Kitchen Monitor" in html
-            assert "Keep Echo Awake" in html
+            assert "Pit Guard" in html
+            assert "Awake: OFF" in html
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as resp:
             assert resp.status == 200
@@ -120,6 +122,23 @@ def run_checks() -> None:
     )
     hist_client._record_history([d3], 2000)
     assert len(d3["history"]) == 1
+
+    # 7. Pace & stall detection
+    climbing = [
+        {"t": 1000, "internal_c": 65.0},
+        {"t": 1600, "internal_c": 67.0},
+    ]
+    pace_up = compute_pace(climbing, target_c=95.0)
+    assert pace_up["rate_c_per_10m"] == 2.0
+    assert pace_up["rate_f_per_10m"] == 3.6
+    assert pace_up["is_stalling"] is False
+
+    stalled = [
+        {"t": 1000, "internal_c": 71.0},  # ~160F
+        {"t": 1660, "internal_c": 71.1},  # barely moved in 11 min
+    ]
+    pace_stall = compute_pace(stalled, target_c=95.0)
+    assert pace_stall["is_stalling"] is True
 
     print("ALL CHECKS PASSED")
 
