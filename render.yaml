@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: meater-echo-dashboard
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python meater_echo.py
+    envVars:
+      - key: MEATER_EMAIL
+        sync: false
+      - key: MEATER_PASSWORD
+        sync: false
+      - key: UNIT
+        value: F
