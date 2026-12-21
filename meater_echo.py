@@ -728,14 +728,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     /* Graph Area (automatically flexes to fill the rest of the Echo Show screen) */
     .chart-box {
       flex: 1;
-      min-height: 120px;
+      min-height: 155px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       border-radius: 13px;
-      padding: 8px 12px 6px;
+      padding: 10px 14px 8px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
     }
 
     .chart-header {
@@ -754,23 +754,107 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     .legend {
       display: flex;
-      gap: 12px;
+      gap: 14px;
       align-items: center;
-      font-weight: 600;
+      font-weight: 700;
       text-transform: none;
       letter-spacing: 0;
       font-size: 12px;
+      color: var(--text);
     }
 
-    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
-    .swatch { width: 11px; height: 3px; border-radius: 2px; display: inline-block; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 12px; height: 3px; border-radius: 2px; display: inline-block; }
 
-    .chart-svg {
+    .chart-body {
       flex: 1;
+      min-height: 105px;
+      display: grid;
+      grid-template-columns: 44px 1fr;
+      grid-template-rows: 1fr 18px;
+      gap: 4px 8px;
+    }
+
+    .chart-y-axis {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: flex-end;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      padding: 2px 0;
+    }
+
+    .chart-plot-wrap {
+      grid-column: 2;
+      grid-row: 1;
+      position: relative;
       width: 100%;
       height: 100%;
-      min-height: 95px;
+      min-height: 100px;
+      border-left: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .chart-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
       display: block;
+    }
+
+    .chart-target-tag {
+      position: absolute;
+      right: 6px;
+      transform: translateY(-50%);
+      background: rgba(15, 14, 13, 0.88);
+      border: 1px solid rgba(34, 197, 94, 0.5);
+      color: var(--ready);
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+      pointer-events: none;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .chart-dot {
+      position: absolute;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+
+    .chart-dot.internal {
+      background: var(--ember);
+      box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.28);
+    }
+
+    .chart-dot.ambient {
+      background: var(--gold);
+      width: 7px;
+      height: 7px;
+    }
+
+    .chart-x-axis {
+      grid-column: 2;
+      grid-row: 2;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
 
     .chart-empty {
@@ -905,10 +989,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       flex-wrap: wrap;
     }
 
-    @media (max-width: 720px) {
+    @media (max-width: 720px), (max-height: 520px) {
       body { overflow: auto; height: auto; min-height: 100vh; }
+      .chart-box { min-height: 185px; }
+    }
+
+    @media (max-width: 720px) {
       .hero-grid { grid-template-columns: 1fr; }
-      .chart-box { min-height: 180px; }
     }
   </style>
 </head>
@@ -1143,11 +1230,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>`;
       }
 
-      const W = 800, H = 190;
-      const padL = 44, padR = 14, padT = 14, padB = 22;
-      const plotW = W - padL - padR;
-      const plotH = H - padT - padB;
-
+      const W = 1000, H = 300;
       const vals = [];
       history.forEach((p) => {
         if (p["internal_" + u] != null) vals.push(p["internal_" + u]);
@@ -1161,38 +1244,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (gMin != null) vals.push(gMin);
       if (gMax != null) vals.push(gMax);
 
+      // Clean rounded 10-degree axis bounds so ticks are always neat numbers
       const rawMin = Math.min(...vals);
       const rawMax = Math.max(...vals);
-      const padVal = Math.max(8, (rawMax - rawMin) * 0.12);
-      const minY = Math.floor((rawMin - padVal) / 5) * 5;
-      const maxY = Math.ceil((rawMax + padVal) / 5) * 5;
-      const spanY = Math.max(1, maxY - minY);
+      const padVal = Math.max(10, (rawMax - rawMin) * 0.14);
+      const minY = Math.floor((rawMin - padVal) / 10) * 10;
+      const maxY = Math.ceil((rawMax + padVal) / 10) * 10;
+      const spanY = Math.max(10, maxY - minY);
 
       const t0 = history[0].t;
       const t1 = history[history.length - 1].t;
       const spanT = Math.max(1, t1 - t0);
 
-      const xOf = (t) => padL + ((t - t0) / spanT) * plotW;
-      const yOf = (v) => padT + (1 - (v - minY) / spanY) * plotH;
+      const xOf = (t) => ((t - t0) / spanT) * W;
+      const yOf = (v) => (1 - (v - minY) / spanY) * H;
+      const yPct = (v) => Math.max(4, Math.min(96, (1 - (v - minY) / spanY) * 100));
 
-      const internalPts = history
-        .filter((p) => p["internal_" + u] != null)
-        .map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["internal_" + u]).toFixed(1)}`);
-      const ambientPts = history
-        .filter((p) => p["ambient_" + u] != null)
-        .map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["ambient_" + u]).toFixed(1)}`);
+      const internalList = history.filter((p) => p["internal_" + u] != null);
+      const ambientList = history.filter((p) => p["ambient_" + u] != null);
 
-      const firstX = internalPts.length ? internalPts[0].split(",")[0] : padL;
-      const lastX = internalPts.length ? internalPts[internalPts.length - 1].split(",")[0] : padL;
-      const baseY = (padT + plotH).toFixed(1);
-      const areaPts = internalPts.length ? `${firstX},${baseY} ${internalPts.join(" ")} ${lastX},${baseY}` : "";
+      const internalPts = internalList.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["internal_" + u]).toFixed(1)}`);
+      const ambientPts = ambientList.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["ambient_" + u]).toFixed(1)}`);
 
-      const midYVal = Math.round((minY + maxY) / 2);
-      const gridLines = [maxY, midYVal, minY].map((yv) => {
-        const py = yOf(yv).toFixed(1);
-        return `
-          <line x1="${padL}" y1="${py}" x2="${W - padR}" y2="${py}" stroke="#2e2a26" stroke-width="1" />
-          <text x="${padL - 7}" y="${(parseFloat(py) + 4).toFixed(1)}" fill="#a8a096" font-size="11" text-anchor="end">${yv}°</text>`;
+      const firstX = internalPts.length ? internalPts[0].split(",")[0] : "0";
+      const lastX = internalPts.length ? internalPts[internalPts.length - 1].split(",")[0] : "0";
+      const areaPts = internalPts.length ? `${firstX},${H} ${internalPts.join(" ")} ${lastX},${H}` : "";
+
+      // 4 clean horizontal gridlines (top, 2/3, 1/3, bottom)
+      const yTicks = [
+        maxY,
+        Math.round(minY + (spanY * 2) / 3),
+        Math.round(minY + spanY / 3),
+        minY,
+      ];
+      const gridLines = [0, 33.33, 66.67, 100].map((pct) => {
+        const py = ((pct / 100) * H).toFixed(1);
+        return `<line x1="0" y1="${py}" x2="${W}" y2="${py}" stroke="#2f2a25" stroke-width="1" vector-effect="non-scaling-stroke" />`;
       }).join("");
 
       let guardBand = "";
@@ -1201,20 +1288,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const yLo = yOf(gMin).toFixed(1);
         const bandH = Math.max(1, parseFloat(yLo) - parseFloat(yHi)).toFixed(1);
         guardBand = `
-          <rect x="${padL}" y="${yHi}" width="${plotW}" height="${bandH}" fill="rgba(234, 179, 8, 0.06)" />
-          <line x1="${padL}" y1="${yHi}" x2="${W - padR}" y2="${yHi}" stroke="rgba(239, 68, 68, 0.45)" stroke-width="1" stroke-dasharray="3 4" />
-          <line x1="${padL}" y1="${yLo}" x2="${W - padR}" y2="${yLo}" stroke="rgba(239, 68, 68, 0.45)" stroke-width="1" stroke-dasharray="3 4" />`;
+          <rect x="0" y="${yHi}" width="${W}" height="${bandH}" fill="rgba(234, 179, 8, 0.07)" />
+          <line x1="0" y1="${yHi}" x2="${W}" y2="${yHi}" stroke="rgba(239, 68, 68, 0.5)" stroke-width="1.2" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
+          <line x1="0" y1="${yLo}" x2="${W}" y2="${yLo}" stroke="rgba(239, 68, 68, 0.5)" stroke-width="1.2" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />`;
       }
 
-      let targetLine = "";
+      let targetLineSvg = "";
+      let targetTagHtml = "";
       if (targetVal != null) {
         const ty = yOf(targetVal).toFixed(1);
-        targetLine = `
-          <line x1="${padL}" y1="${ty}" x2="${W - padR}" y2="${ty}" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="6 5" />
-          <text x="${W - padR - 4}" y="${Math.max(12, parseFloat(ty) - 5).toFixed(1)}" fill="#22c55e" font-size="11" font-weight="700" text-anchor="end">Target ${Math.round(targetVal)}${suffix}</text>`;
+        targetLineSvg = `<line x1="0" y1="${ty}" x2="${W}" y2="${ty}" stroke="#22c55e" stroke-width="1.8" stroke-dasharray="6 5" vector-effect="non-scaling-stroke" />`;
+        targetTagHtml = `<div class="chart-target-tag" style="top:${yPct(targetVal).toFixed(1)}%;">Target ${Math.round(targetVal)}${suffix}</div>`;
       }
 
+      const lastInternalDot = internalList.length
+        ? `<div class="chart-dot internal" style="left:100%; top:${yPct(internalList[internalList.length - 1]["internal_" + u]).toFixed(1)}%;"></div>`
+        : "";
+      const lastAmbientDot = ambientList.length
+        ? `<div class="chart-dot ambient" style="left:100%; top:${yPct(ambientList[ambientList.length - 1]["ambient_" + u]).toFixed(1)}%;"></div>`
+        : "";
+
       const startLabel = new Date(t0 * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const midLabel = new Date(((t0 + t1) / 2) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       const endLabel = new Date(t1 * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
       const gradId = "emberGrad_" + escapeHtml(dev.id).replace(/[^a-zA-Z0-9]/g, "");
 
@@ -1228,22 +1323,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <span class="legend-item"><span class="swatch" style="background:#22c55e;"></span>Target</span>
             </div>
           </div>
-          <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-            <defs>
-              <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#f97316" stop-opacity="0.32" />
-                <stop offset="100%" stop-color="#f97316" stop-opacity="0.0" />
-              </linearGradient>
-            </defs>
-            ${gridLines}
-            ${guardBand}
-            ${targetLine}
-            ${areaPts ? `<polygon points="${areaPts}" fill="url(#${gradId})" />` : ""}
-            ${ambientPts.length > 1 ? `<polyline points="${ambientPts.join(" ")}" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="4 3" opacity="0.88" />` : ""}
-            ${internalPts.length > 1 ? `<polyline points="${internalPts.join(" ")}" fill="none" stroke="#f97316" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" />` : ""}
-            <text x="${padL}" y="${H - 5}" fill="#a8a096" font-size="11" text-anchor="start">${escapeHtml(startLabel)}</text>
-            <text x="${W - padR}" y="${H - 5}" fill="#a8a096" font-size="11" text-anchor="end">${escapeHtml(endLabel)}</text>
-          </svg>
+          <div class="chart-body">
+            <div class="chart-y-axis">
+              ${yTicks.map((yv) => `<span>${yv}°</span>`).join("")}
+            </div>
+            <div class="chart-plot-wrap">
+              <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#f97316" stop-opacity="0.30" />
+                    <stop offset="100%" stop-color="#f97316" stop-opacity="0.0" />
+                  </linearGradient>
+                </defs>
+                ${gridLines}
+                ${guardBand}
+                ${targetLineSvg}
+                ${areaPts ? `<polygon points="${areaPts}" fill="url(#${gradId})" />` : ""}
+                ${ambientPts.length > 1 ? `<polyline points="${ambientPts.join(" ")}" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="5 4" opacity="0.9" vector-effect="non-scaling-stroke" />` : ""}
+                ${internalPts.length > 1 ? `<polyline points="${internalPts.join(" ")}" fill="none" stroke="#f97316" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />` : ""}
+              </svg>
+              ${targetTagHtml}
+              ${lastAmbientDot}
+              ${lastInternalDot}
+            </div>
+            <div class="chart-x-axis">
+              <span>${escapeHtml(startLabel)}</span>
+              <span>${escapeHtml(midLabel)}</span>
+              <span>${escapeHtml(endLabel)}</span>
+            </div>
+          </div>
         </div>`;
     }
 
