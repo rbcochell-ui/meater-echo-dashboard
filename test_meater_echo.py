@@ -80,9 +80,46 @@ def run_checks() -> None:
             assert data["mode"] == "mock"
             assert len(data["devices"]) == 1
             assert data["devices"][0]["cook_name"] == "Smoked Brisket Flat (Demo)"
+            assert len(data["devices"][0]["history"]) >= 2
     finally:
         server.shutdown()
         server.server_close()
+
+    # 6. History recording deduplicates same timestamp and resets on new cook_id
+    hist_client = MeaterCloudClient(email="", password="", mock=False)
+    d1 = normalize_device(
+        {
+            "id": "probe-x",
+            "temperature": {"internal": 50.0, "ambient": 105.0},
+            "cook": {"id": "cook-A", "name": "Ribs", "state": "Started", "temperature": {"target": 95.0, "peak": 50.0}, "time": {"elapsed": 100, "remaining": 3000}},
+            "updated_at": 1000,
+        }
+    )
+    hist_client._record_history([d1], 1000)
+    hist_client._record_history([d1], 1005)  # same updated_at -> no duplicate
+    assert len(d1["history"]) == 1
+
+    d2 = normalize_device(
+        {
+            "id": "probe-x",
+            "temperature": {"internal": 52.0, "ambient": 106.0},
+            "cook": {"id": "cook-A", "name": "Ribs", "state": "Started", "temperature": {"target": 95.0, "peak": 52.0}, "time": {"elapsed": 130, "remaining": 2970}},
+            "updated_at": 1030,
+        }
+    )
+    hist_client._record_history([d2], 1030)
+    assert len(d2["history"]) == 2
+
+    d3 = normalize_device(
+        {
+            "id": "probe-x",
+            "temperature": {"internal": 25.0, "ambient": 25.0},
+            "cook": {"id": "cook-B", "name": "Steak", "state": "Started", "temperature": {"target": 54.0, "peak": 25.0}, "time": {"elapsed": 10, "remaining": 1200}},
+            "updated_at": 2000,
+        }
+    )
+    hist_client._record_history([d3], 2000)
+    assert len(d3["history"]) == 1
 
     print("ALL CHECKS PASSED")
 

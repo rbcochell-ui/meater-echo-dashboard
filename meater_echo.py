@@ -20,6 +20,7 @@ from typing import Any
 API_BASE = "https://public-api.cloud.meater.com/v1"
 CACHE_TTL_SECONDS = 30  # MEATER recommends max 2 requests per 60s
 HTTP_TIMEOUT_SECONDS = 15
+MAX_HISTORY_POINTS = 1500  # ~12.5 hours at 30s intervals
 
 
 def resolve_env_paths(base_dir: Path) -> list[Path]:
@@ -76,6 +77,7 @@ def normalize_device(raw: dict[str, Any]) -> dict[str, Any]:
         peak_c = cook_temps.get("peak")
         elapsed_s = cook_time.get("elapsed")
         remaining_s = cook_time.get("remaining")
+        cook_id = str(cook.get("id") or "")
         cook_name = cook.get("name") or "Active Cook"
         cook_state = cook.get("state") or "Cooking"
     else:
@@ -83,6 +85,7 @@ def normalize_device(raw: dict[str, Any]) -> dict[str, Any]:
         peak_c = None
         elapsed_s = None
         remaining_s = None
+        cook_id = ""
         cook_name = "Probe Connected (No Active Cook)"
         cook_state = "Idle"
 
@@ -95,6 +98,7 @@ def normalize_device(raw: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "id": str(raw.get("id") or "probe"),
+        "cook_id": cook_id,
         "cook_name": cook_name,
         "state": cook_state,
         "has_cook": isinstance(cook, dict),
@@ -146,6 +150,36 @@ class MeaterCloudClient:
         self._cache_payload: dict[str, Any] | None = None
         self._cache_ts: float = 0.0
         self._mock_start = time.time()
+        self._history: dict[str, list[dict[str, Any]]] = {}
+        self._history_cook_id: dict[str, str] = {}
+
+    def _record_history(self, devices: list[dict[str, Any]], now_ts: int) -> None:
+        """Append live temperature points per probe, resetting when a new cook starts."""
+        for dev in devices:
+            dev_id = dev["id"]
+            cook_id = dev.get("cook_id") or ""
+            if self._history_cook_id.get(dev_id) != cook_id:
+                self._history[dev_id] = []
+                self._history_cook_id[dev_id] = cook_id
+
+            series = self._history.setdefault(dev_id, [])
+            sample_ts = int(dev.get("updated_at") or now_ts)
+            if dev.get("internal_c") is not None:
+                if not series or series[-1]["t"] != sample_ts:
+                    series.append(
+                        {
+                            "t": sample_ts,
+                            "internal_c": dev["internal_c"],
+                            "internal_f": dev["internal_f"],
+                            "ambient_c": dev["ambient_c"],
+                            "ambient_f": dev["ambient_f"],
+                            "target_c": dev["target_c"],
+                            "target_f": dev["target_f"],
+                        }
+                    )
+                    if len(series) > MAX_HISTORY_POINTS:
+                        del series[:-MAX_HISTORY_POINTS]
+            dev["history"] = list(series)
 
     def _reload_credentials_if_needed(self) -> None:
         for path in self._env_paths:
@@ -235,7 +269,27 @@ class MeaterCloudClient:
                 "updated_at": int(time.time()),
             }
         ]
-        return [normalize_device(d) for d in raw_devices]
+        devices = [normalize_device(d) for d in raw_devices]
+        now_int = int(time.time())
+        # Pre-seed a realistic 40-minute mock curve so the chart is immediately visible in demo mode
+        mock_history = []
+        for step in range(20, 0, -1):
+            t = now_int - step * 120
+            ic = round(58.0 + (20 - step) * 0.78 + temp_bump, 1)
+            ac = round(107.5 + ((step % 3) - 1) * 1.1, 1)
+            mock_history.append(
+                {
+                    "t": t,
+                    "internal_c": ic,
+                    "internal_f": c_to_f(ic),
+                    "ambient_c": ac,
+                    "ambient_f": c_to_f(ac),
+                    "target_c": 95.0,
+                    "target_f": c_to_f(95.0),
+                }
+            )
+        devices[0]["history"] = mock_history
+        return devices
 
     def get_status(self, force: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -270,11 +324,13 @@ class MeaterCloudClient:
                         raise
 
                 raw_devices = (resp.get("data") or {}).get("devices") or []
+                normalized = [normalize_device(d) for d in raw_devices]
+                self._record_history(normalized, int(now))
                 payload = {
                     "ok": True,
                     "mode": "live",
                     "fetched_at": int(now),
-                    "devices": [normalize_device(d) for d in raw_devices],
+                    "devices": normalized,
                     "error": None,
                 }
             except urllib.error.HTTPError as exc:
@@ -547,6 +603,65 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     .meta-row strong { color: var(--text); font-weight: 700; }
 
+    .chart-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+
+    .legend {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      font-weight: 600;
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: 13px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .swatch {
+      width: 12px;
+      height: 3px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+
+    .chart-svg {
+      width: 100%;
+      height: clamp(135px, 22vh, 210px);
+      display: block;
+    }
+
+    .chart-empty {
+      color: var(--muted);
+      font-size: 14px;
+      padding: 20px 8px;
+      text-align: center;
+    }
+
     .empty-state {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -655,6 +770,107 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         .replace(/"/g, "&quot;");
     }
 
+    function renderChart(dev) {
+      const history = dev.history || [];
+      const u = unit.toLowerCase();
+      const suffix = "°" + unit;
+
+      if (history.length < 2) {
+        return `
+          <div class="chart-box">
+            <div class="chart-header"><span>Temperature Curve</span></div>
+            <div class="chart-empty">Building live graph… next point arrives in 30s.</div>
+          </div>`;
+      }
+
+      const W = 720, H = 180;
+      const padL = 48, padR = 16, padT = 14, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const vals = [];
+      history.forEach((p) => {
+        if (p["internal_" + u] != null) vals.push(p["internal_" + u]);
+        if (p["ambient_" + u] != null) vals.push(p["ambient_" + u]);
+      });
+      const targetVal = dev["target_" + u];
+      if (targetVal != null) vals.push(targetVal);
+
+      const rawMin = Math.min(...vals);
+      const rawMax = Math.max(...vals);
+      const padVal = Math.max(8, (rawMax - rawMin) * 0.12);
+      const minY = Math.floor((rawMin - padVal) / 5) * 5;
+      const maxY = Math.ceil((rawMax + padVal) / 5) * 5;
+      const spanY = Math.max(1, maxY - minY);
+
+      const t0 = history[0].t;
+      const t1 = history[history.length - 1].t;
+      const spanT = Math.max(1, t1 - t0);
+
+      const xOf = (t) => padL + ((t - t0) / spanT) * plotW;
+      const yOf = (v) => padT + (1 - (v - minY) / spanY) * plotH;
+
+      const internalPts = history
+        .filter((p) => p["internal_" + u] != null)
+        .map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["internal_" + u]).toFixed(1)}`);
+      const ambientPts = history
+        .filter((p) => p["ambient_" + u] != null)
+        .map((p) => `${xOf(p.t).toFixed(1)},${yOf(p["ambient_" + u]).toFixed(1)}`);
+
+      const firstX = internalPts.length ? internalPts[0].split(",")[0] : padL;
+      const lastX = internalPts.length ? internalPts[internalPts.length - 1].split(",")[0] : padL;
+      const baseY = (padT + plotH).toFixed(1);
+      const areaPts = internalPts.length ? `${firstX},${baseY} ${internalPts.join(" ")} ${lastX},${baseY}` : "";
+
+      const midYVal = Math.round((minY + maxY) / 2);
+      const yTicks = [maxY, midYVal, minY];
+      const gridLines = yTicks.map((yv) => {
+        const py = yOf(yv).toFixed(1);
+        return `
+          <line x1="${padL}" y1="${py}" x2="${W - padR}" y2="${py}" stroke="#2e2a26" stroke-width="1" />
+          <text x="${padL - 8}" y="${(parseFloat(py) + 4).toFixed(1)}" fill="#a8a096" font-size="11" text-anchor="end">${yv}°</text>`;
+      }).join("");
+
+      let targetLine = "";
+      if (targetVal != null) {
+        const ty = yOf(targetVal).toFixed(1);
+        targetLine = `
+          <line x1="${padL}" y1="${ty}" x2="${W - padR}" y2="${ty}" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="6 5" />
+          <text x="${W - padR - 4}" y="${Math.max(12, parseFloat(ty) - 5).toFixed(1)}" fill="#22c55e" font-size="11" font-weight="700" text-anchor="end">Target ${Math.round(targetVal)}${suffix}</text>`;
+      }
+
+      const startLabel = new Date(t0 * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const endLabel = new Date(t1 * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const gradId = "emberGrad_" + escapeHtml(dev.id).replace(/[^a-zA-Z0-9]/g, "");
+
+      return `
+        <div class="chart-box">
+          <div class="chart-header">
+            <span>Temperature Curve</span>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background:#f97316;"></span>Internal</span>
+              <span class="legend-item"><span class="swatch" style="background:#eab308;"></span>Ambient</span>
+              <span class="legend-item"><span class="swatch" style="background:#22c55e;"></span>Target</span>
+            </div>
+          </div>
+          <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#f97316" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="#f97316" stop-opacity="0.0" />
+              </linearGradient>
+            </defs>
+            ${gridLines}
+            ${targetLine}
+            ${areaPts ? `<polygon points="${areaPts}" fill="url(#${gradId})" />` : ""}
+            ${ambientPts.length > 1 ? `<polyline points="${ambientPts.join(" ")}" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="4 3" opacity="0.85" />` : ""}
+            ${internalPts.length > 1 ? `<polyline points="${internalPts.join(" ")}" fill="none" stroke="#f97316" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" />` : ""}
+            <text x="${padL}" y="${H - 6}" fill="#a8a096" font-size="11" text-anchor="start">${escapeHtml(startLabel)}</text>
+            <text x="${W - padR}" y="${H - 6}" fill="#a8a096" font-size="11" text-anchor="end">${escapeHtml(endLabel)}</text>
+          </svg>
+        </div>`;
+    }
+
     function render(data) {
       lastData = data;
       modeBadge.style.display = data.mode === "mock" ? "inline-block" : "none";
@@ -720,6 +936,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <span>Progress: <strong>${pct}%</strong></span>
               </div>
             </div>
+
+            ${renderChart(dev)}
           </section>`;
       }).join("");
 
